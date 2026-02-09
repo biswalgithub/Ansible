@@ -1,0 +1,208 @@
+[root@blvd-ansible playbooks]# cat Puppet-Agent-deploy_sou.yaml
+---
+- name: Puppet Agent deployment (safe no-touch logic)
+  hosts: puppet_agents_1
+  become: yes
+  gather_facts: yes
+
+  vars:
+    puppet_server: blvp-puppet8.manh.com
+    puppet_env: production
+    pkg_dir: /tmp/puppet_pkg
+    puppet_log: /var/log/puppet-agent-ansible.log
+
+  tasks:
+
+  ############################################################
+  # PACKAGE SELECTION
+  ############################################################
+
+  - name: Select Puppet package
+    set_fact:
+      puppet_pkg: "{{ lookup('template', 'puppet_pkg.j2') | trim }}"
+
+  - name: Fail if OS unsupported
+    fail:
+      msg: "Unsupported OS {{ ansible_distribution }} {{ ansible_distribution_version }}"
+    when: puppet_pkg == "unsupported"
+
+  - name: Extract required Puppet version
+    set_fact:
+      required_puppet_version: "{{ puppet_pkg | regex_findall('([0-9]+\\.[0-9]+\\.[0-9]+)') | first }}"
+
+  ############################################################
+  # INSTALLED VERSION CHECK
+  ############################################################
+
+  - name: Check installed Puppet version
+    command: /opt/puppetlabs/bin/puppet --version
+    register: installed_puppet
+    failed_when: false
+    changed_when: false
+
+  - name: Set Puppet version OK flag
+    set_fact:
+      puppet_version_ok: >-
+        {{
+          installed_puppet.rc == 0 and
+          installed_puppet.stdout == required_puppet_version
+        }}
+
+  ############################################################
+  # SERVICE CHECK
+  ############################################################
+
+  - name: Collect service facts
+    service_facts:
+
+  - name: Set Puppet service running flag
+    set_fact:
+      puppet_service_running: >-
+        {{
+          'puppet' in ansible_facts.services and
+          ansible_facts.services['puppet'].state == 'running'
+        }}
+
+  ############################################################
+  # CONFIG CHECK
+  ############################################################
+
+  - name: Check puppet.conf exists
+    stat:
+      path: /etc/puppetlabs/puppet/puppet.conf
+    register: puppet_conf_stat
+
+  - name: Read puppet.conf
+    slurp:
+      path: /etc/puppetlabs/puppet/puppet.conf
+    when: puppet_conf_stat.stat.exists
+    register: puppet_conf_raw
+
+  - name: Validate puppet.conf
+    set_fact:
+      puppet_conf_ok: >-
+        {{
+          puppet_conf_stat.stat.exists and
+          (puppet_conf_raw.content | b64decode is search('server = ' ~ puppet_server)) and
+          (puppet_conf_raw.content | b64decode is search(
+            'certname = ' ~ (ansible_fqdn | default(inventory_hostname))
+          ))
+        }}
+
+  ############################################################
+  # FINAL DECISION
+  ############################################################
+
+  - name: Decide NO-TOUCH mode
+    set_fact:
+      puppet_already_ok: >-
+        {{
+          puppet_version_ok and
+          puppet_conf_ok | default(false) and
+          puppet_service_running | default(false)
+        }}
+
+  - name: Decision summary
+    debug:
+      msg:
+        - "Installed version : {{ installed_puppet.stdout | default('not installed') }}"
+        - "Required version  : {{ required_puppet_version }}"
+        - "Version OK        : {{ puppet_version_ok }}"
+        - "Config OK         : {{ puppet_conf_ok | default(false) }}"
+        - "Service running   : {{ puppet_service_running }}"
+        - "NO-TOUCH MODE     : {{ puppet_already_ok }}"
+
+  ############################################################
+  # STOP / REMOVE (ONLY IF VERSION WRONG)
+  ############################################################
+
+  - name: Stop Puppet service
+    when: not puppet_version_ok
+    service:
+      name: puppet
+      state: stopped
+    ignore_errors: true
+
+  - name: Remove Puppet agent
+    when: not puppet_version_ok
+    package:
+      name: puppet-agent
+      state: absent
+      disablerepo: "*"
+    ignore_errors: true
+
+  - name: Remove Puppet SSL certs ONLY on version mismatch
+    when: not puppet_version_ok
+    file:
+      path: /etc/puppetlabs/puppet/ssl
+      state: absent
+
+  ############################################################
+  # INSTALL FROM LOCAL PACKAGE
+  ############################################################
+
+  - name: Create temp package dir
+    when: not puppet_version_ok
+    file:
+      path: "{{ pkg_dir }}"
+      state: directory
+      mode: '0755'
+
+  - name: Copy Puppet package
+    when: not puppet_version_ok
+    copy:
+      src: "{{ puppet_pkg }}"
+      dest: "{{ pkg_dir }}/{{ puppet_pkg }}"
+      mode: '0644'
+
+  - name: Install RPM
+    when: not puppet_version_ok and puppet_pkg.endswith('.rpm')
+    yum:
+      name: "{{ pkg_dir }}/{{ puppet_pkg }}"
+      state: present
+      disablerepo: "*"
+      disable_gpg_check: yes
+
+  - name: Install DEB
+    when: not puppet_version_ok and puppet_pkg.endswith('.deb')
+    apt:
+      deb: "{{ pkg_dir }}/{{ puppet_pkg }}"
+
+  ############################################################
+  # CONFIGURE PUPPET
+  ############################################################
+
+  - name: Configure puppet.conf
+    when: not puppet_already_ok
+    copy:
+      dest: /etc/puppetlabs/puppet/puppet.conf
+      owner: root
+      group: root
+      mode: '0644'
+      content: |
+        [main]
+        server = {{ puppet_server }}
+        environment = {{ puppet_env }}
+        certname = {{ ansible_fqdn | default(inventory_hostname) }}
+        runinterval = 1h
+
+  ############################################################
+  # START & RUN AGENT (LOG ONLY INTERNAL OUTPUT)
+  ############################################################
+
+  - name: Enable and start Puppet service
+    when: not puppet_already_ok
+    service:
+      name: puppet
+      enabled: yes
+      state: started
+
+  - name: Run Puppet agent and log output (do not fail play)
+    when: not puppet_already_ok
+    shell: |
+      echo "===== $(date) =====" >> {{ puppet_log }}
+      /opt/puppetlabs/bin/puppet agent -t >> {{ puppet_log }} 2>&1
+    register: puppet_run
+    failed_when: false
+    changed_when: false
+[root@blvd-ansible playbooks]#
